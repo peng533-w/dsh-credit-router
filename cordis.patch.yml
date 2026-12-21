@@ -1,0 +1,8 @@
+# Register the credit-router plugin. It observes credit state files and drives
+# model selection through existing host services (agentDefaultModel /
+# sessionController), and optionally registers one virtual provider route
+# `credit-router` whose single `auto` model forwards to the scheduler's current
+# target line (disable via the proxyRoute config).
+- insert:
+    - id: credit-router
+      name: dsh-credit-router
