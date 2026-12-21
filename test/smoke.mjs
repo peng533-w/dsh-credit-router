@@ -109,6 +109,17 @@ const calls = []
 const llmCalls = []
 const fakeLlm = {
   registerAdapter(routes, adapter) {
+    // 复刻宿主 prepareRoutes 的无条件调用面（_llmhost/index.js prepareRoutes + 计量路径）：
+    // 适配器缺 providerRetryPolicy/imageRequestPricing/imageRequestTarget 任一方法，插件加载即崩
+    for (const provider of routes) {
+      const info = adapter.providerInfo(provider)
+      if (info.id !== provider || typeof info.name !== 'string' || info.name.length === 0) {
+        throw new Error(`bad providerInfo for "${provider}"`)
+      }
+      adapter.providerRetryPolicy(provider)
+      adapter.imageRequestPricing(provider, 'auto')
+      adapter.imageRequestTarget(provider, 'auto', { width: 1, height: 1, bytes: 4 })
+    }
     llmCalls.push({ kind: 'register', routes })
     return { replace(next) { llmCalls.push({ kind: 'replace', routes: next }) } }
   },
