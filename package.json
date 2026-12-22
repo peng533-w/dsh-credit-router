@@ -2,7 +2,7 @@
   "name": "dsh-credit-router",
   "displayName": "积分调度器 Credit Router",
   "description": "把每日刷新、定期刷新、会到期的模型供应商放在一起，按剩余时间自动切换消耗目标，减少积分浪费",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.mjs",

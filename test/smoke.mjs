@@ -11,7 +11,17 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { __test, apply, name, inject, PROXY_ROUTE, PROXY_MODEL } from '../lib/index.mjs'
 
-const { collectLines, decide, pickBurnModel, pickGatewayModel, DEFAULTS, createProxyAdapter } = __test
+const {
+  collectLines,
+  decide,
+  pickBurnModel,
+  pickGatewayModel,
+  DEFAULTS,
+  createProxyAdapter,
+  isAuthError,
+  lineDownProviders,
+  workbuddyProbeDown,
+} = __test
 
 // ---- 1. 收集器（真实文件，只读） ----
 const now = Date.now()
@@ -49,6 +59,11 @@ const decision2 = decide(lines, config, state2, now)
 assert.equal(decision2.target.provider, decision.ranked.at(-1).provider, '固定应生效')
 
 // ---- 2b. 免费网关兜底 ----
+// 探针池样本（2c 健康过滤也用）：ok 池让 decide 不受真实 workbuddy 池状态影响
+const fakePoolOk = {
+  credits: { a1: { atMs: now, credits: { total: 10 } } },
+  probes: { a1: { outcome: 'ok', atMs: now - 1000 } },
+}
 const gwDsh = {
   key: 'dsh-model', provider: 'dsh-model', title: 'dsh-model 免费池', kind: 'gateway',
   credits: 0, unit: '免费', buckets: [], urgency: 0, displayOnly: false,
@@ -65,12 +80,54 @@ assert.equal(fb.target?.provider, 'dsh-model', '积分线均不紧急时应兜�
 assert.ok(fb.fallback, '兜底决策应带 fallback 标记')
 // 有紧急积分线 → 积分线优先
 const urgent = { key: 'wb', provider: 'workbuddy', title: 'WorkBuddy', kind: 'expiring', credits: 100, unit: '分', buckets: [{ amount: 100, expiresAt: now + 3600_000 }], urgency: 100, displayOnly: false }
-assert.equal(decide([urgent, gwDsh], config, { pins: {} }, now).target?.provider, 'workbuddy', '紧急积分线优先于免费兜底')
+assert.equal(
+  decide([urgent, gwDsh], config, { pins: {} }, now, fakePoolOk).target?.provider,
+  'workbuddy',
+  '紧急积分线优先于免费兜底',
+)
 // 关闭兜底
 assert.equal(decide([gwDsh], { ...config, freeFallback: false }, { pins: {} }, now).target, null, 'freeFallback=false 时不兜底')
 // 固定免费网关
 assert.equal(decide([urgent, gwDsh], config, { pins: { 'dsh-model': now + 3600_000 } }, now).target?.provider, 'dsh-model', '固定免费网关应生效')
 console.log('== 免费网关兜底策略 OK')
+
+// ---- 2c. 线路健康：认证冷却 / workbuddy 探针失败不参与调度 ----
+assert.ok(isAuthError(new Error('HTTP 401 Authorization Required')))
+assert.ok(isAuthError(new Error('API 密钥无效 AUTH')))
+assert.ok(isAuthError(new Error('{"code":"invalid_api_key"}')))
+assert.ok(!isAuthError(new Error('HTTP 500 Internal Server Error')))
+assert.ok(!isAuthError(new Error('model not found')))
+const fakePoolDown = {
+  credits: { a1: { atMs: now, credits: { total: 10 } } },
+  probes: { a1: { outcome: 'failed', atMs: now - 1000 } },
+}
+const fakePoolStale = {
+  credits: { a1: { atMs: now, credits: { total: 10 } } },
+  probes: { a1: { outcome: 'failed', atMs: now - 25 * 3600_000 } },
+}
+const fakePoolMixed = {
+  credits: { a1: { atMs: now, credits: { total: 10 } }, a2: { atMs: now, credits: { total: 5 } } },
+  probes: { a1: { outcome: 'failed', atMs: now }, a2: { outcome: 'ok', atMs: now } },
+}
+assert.ok(workbuddyProbeDown(now, fakePoolDown), '唯一账号探针失败 → 线不可用')
+assert.ok(!workbuddyProbeDown(now, fakePoolOk), '探针正常 → 线可用')
+assert.ok(!workbuddyProbeDown(now, fakePoolStale), '超过 24h 的旧探针不算')
+assert.ok(!workbuddyProbeDown(now, fakePoolMixed), '还有账号活着 → 线可用')
+const downMap = lineDownProviders({ downUntil: { codearts: now + 3600_000 } }, now, fakePoolDown)
+assert.ok(downMap.codearts && downMap.workbuddy, '冷却 + 探针失败都应标记')
+assert.ok(!('officeace' in downMap), '没信号的线不标记')
+// 冷却中的线被 decide 跳过，兜底到免费网关
+const downDecision = decide(
+  [urgent, gwDsh],
+  config,
+  { pins: {}, downUntil: { workbuddy: now + 3600_000 } },
+  now,
+  fakePoolOk,
+)
+assert.equal(downDecision.target?.provider, 'dsh-model', '认证冷却中的线应被跳过')
+assert.ok(downDecision.down?.workbuddy, '决策应携带 down 信息')
+// 探针失败的线同样被跳过（lineDownProviders 从池文件读出）
+console.log('== 线路健康过滤 OK')
 
 // ---- 3. 烧钱模型启发式 ----
 assert.equal(pickBurnModel(['glm-5.3', 'deepseek-v4.1-flash', 'kimi-k3-pro']), 'deepseek-v4.1-flash')
@@ -242,6 +299,74 @@ console.log('== mock apply 流程 OK，路由：', calls.filter((c) => c.kind ==
   const fb = await fallbackAdapter.prepareCall(PROXY_ROUTE, PROXY_MODEL)
   assert.equal(fb.model.context.contextWindow, 131072)
   assert.ok(!fb.model.reasoning, '镜像失败时不声明推理档位')
+
+  // 认证失败自动换线：第一条线 401 → 冷却标记 + 换第二条线重试成功
+  const failLlm = {
+    resolveModelInfo: async () => ({ inputModalities: ['text'], context: { contextWindow: 8192 } }),
+    stream: async function* (options) {
+      if (options.provider === 'dead-line') throw new Error('HTTP 401 Authorization Required')
+      yield { type: 'text', text: 'from:' + options.provider }
+    },
+  }
+  const downCalls = []
+  let resolveCount = 0
+  const failAdapter = createProxyAdapter({
+    getConfig: () => ({}),
+    resolveTarget: () =>
+      resolveCount++ === 0 ? { provider: 'dead-line', model: 'm1' } : { provider: 'good-line', model: 'm2' },
+    llm: failLlm,
+    markDown: (p) => downCalls.push(p),
+  })
+  const fp = await failAdapter.prepareCall(PROXY_ROUTE, PROXY_MODEL)
+  const fchunks = []
+  for await (const c of fp.stream({ messages: [] })) fchunks.push(c)
+  assert.deepEqual(downCalls, ['dead-line'], '认证失败应标记冷却')
+  assert.deepEqual(fchunks.map((c) => c.text), ['from:good-line'], '应自动换线拿到输出')
+
+  // 非认证错误原样抛出，不换线
+  const errLlm = {
+    resolveModelInfo: async () => ({}),
+    stream: async function* () {
+      throw new Error('HTTP 500 Internal Server Error')
+    },
+  }
+  const errAdapter = createProxyAdapter({
+    getConfig: () => ({}),
+    resolveTarget: () => ({ provider: 'x', model: 'm' }),
+    llm: errLlm,
+    markDown: (p) => downCalls.push(p),
+  })
+  const ep = await errAdapter.prepareCall(PROXY_ROUTE, PROXY_MODEL)
+  await assert.rejects(async () => {
+    for await (const c of ep.stream({ messages: [] })) void c
+  }, /500/)
+  assert.deepEqual(downCalls, ['dead-line'], '非认证错误不触发冷却')
+
+  // 已产出 chunk 后认证失败：冷却但不换线（避免重复输出）
+  const midLlm = {
+    resolveModelInfo: async () => ({}),
+    stream: async function* () {
+      yield { type: 'text', text: 'partial' }
+      throw new Error('401 invalid_api_key')
+    },
+  }
+  const midAdapter = createProxyAdapter({
+    getConfig: () => ({}),
+    resolveTarget: () => ({ provider: 'mid-line', model: 'm' }),
+    llm: midLlm,
+    markDown: (p) => downCalls.push(p),
+  })
+  const mp = await midAdapter.prepareCall(PROXY_ROUTE, PROXY_MODEL)
+  const midChunks = []
+  await assert.rejects(
+    async () => {
+      for await (const c of mp.stream({ messages: [] })) midChunks.push(c)
+    },
+    /积分路由/,
+    '中途认证失败应抛带上下文的错误',
+  )
+  assert.deepEqual(midChunks.map((c) => c.text), ['partial'])
+  assert.deepEqual(downCalls, ['dead-line', 'mid-line'], '中途失败也冷却该线')
   console.log('== auto 代理适配器 OK')
 }
 
