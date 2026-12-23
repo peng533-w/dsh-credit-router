@@ -14,6 +14,9 @@ import { __test, apply, name, inject, PROXY_ROUTE, PROXY_MODEL } from '../lib/in
 const {
   collectLines,
   decide,
+  computeLineMetrics,
+  measuredBurnRate,
+  recordBurnSamples,
   pickBurnModel,
   pickGatewayModel,
   DEFAULTS,
@@ -52,6 +55,7 @@ for (const line of lines) {
     `  [${line.key}] ${line.title} kind=${line.kind}` +
       ` credits=${line.credits ?? '-'}${line.unit ? line.unit : ''}` +
       ` urgency=${line.urgency} displayOnly=${!!line.displayOnly}` +
+      ` pressure=${line.pressure} burn=${line.burnRate}(${line.burnRateSource}) atRisk=${line.atRisk} deficit=${line.deficit}` +
       ` detail=${line.detail}`,
   )
 }
@@ -244,6 +248,87 @@ console.log('== 网关模型选择 OK')
   assert.equal(gatewayFamily('workbuddy'), null)
 }
 console.log('== 网关子供应商拆分 OK')
+
+// ---- 3d. 分层到期压力（A）+ 实际燃烧速率风险（B） ----
+{
+  const t = now
+  const layered = {
+    key: 'layered', provider: 'workbuddy', title: '分层测试', kind: 'expiring',
+    credits: 300, unit: '分', displayOnly: false,
+    buckets: [
+      { amount: 100, expiresAt: t + 10 * 3600_000 },
+      { amount: 100, expiresAt: t + 100 * 3600_000 },
+      { amount: 100, expiresAt: t + 1000 * 3600_000 },
+    ],
+  }
+  computeLineMetrics(layered, t, { burnRates: {} }, { burnSamples: {} })
+  assert.equal(layered.pressure, 10, '分层压力 = max(100/10, 200/100, 300/1000)=10')
+  assert.equal(layered.urgency, 11.1, '旧 urgency 仅作兼容展示（10+1+0.1）')
+  assert.equal(layered.atRisk, 300, '无燃烧速率时可作废额度 = 全部到期额度')
+  assert.equal(layered.deficit, 10)
+  computeLineMetrics(layered, t, { burnRates: { layered: 15 } }, {})
+  assert.equal(layered.burnRate, 15)
+  assert.equal(layered.burnRateSource, 'config')
+  assert.equal(layered.atRisk, 0, '燃烧速率 15 > 压力 10 → 可按期烧完，无风险')
+  assert.equal(layered.deficit, 0)
+  // 实测燃烧速率：只统计连续活跃（调度目标）区间
+  const sampleState = {
+    lastTarget: 'workbuddy',
+    burnSamples: {
+      workbuddy: [
+        { t: t - 3 * 3600_000, c: 1200, a: 1 },
+        { t: t - 2 * 3600_000, c: 1000, a: 0 },
+        { t: t - 1 * 3600_000, c: 800, a: 1 },
+        { t, c: 600, a: 1 },
+      ],
+    },
+  }
+  assert.ok(Math.abs(measuredBurnRate('workbuddy', sampleState, t) - 200) < 0.01, '活跃 1h 消耗 200 → 200 分/时')
+  // 采样器：基线/活跃标记/5 分钟后的真实消耗估算
+  const st = { lastTarget: 'workbuddy', burnSamples: {} }
+  const wbLine = { key: 'workbuddy', provider: 'workbuddy', kind: 'expiring', displayOnly: false, credits: 1000 }
+  assert.equal(recordBurnSamples(t, [wbLine], st), true)
+  assert.equal(st.burnSamples.workbuddy[0].a, 1)
+  wbLine.credits = 900
+  recordBurnSamples(t + 5 * 60_000, [wbLine], st)
+  assert.ok(Math.abs(measuredBurnRate('workbuddy', st, t + 5 * 60_000) - 1200) < 0.01, '5 分钟耗 100 → 1200 分/时')
+  st.lastTarget = 'codearts'
+  recordBurnSamples(t + 5 * 60_000 + 1000, [wbLine], st)
+  assert.equal(st.burnSamples.workbuddy.at(-1).a, 0, '切换目标后旧线立即打回非活跃')
+  // decide：按缺口排序；缺口接近才轮换；全无风险时保留当前线（不切免费兜底）
+  const risky = {
+    key: 'workbuddy', provider: 'workbuddy', title: '工作线', kind: 'expiring', credits: 100, unit: '分', displayOnly: false,
+    buckets: [{ amount: 100, expiresAt: t + 3600_000 }],
+  }
+  const far = {
+    key: 'codearts', provider: 'codearts', title: '远期线', kind: 'expiring', credits: 1000, unit: '分', displayOnly: false,
+    buckets: [{ amount: 1000, expiresAt: t + 100 * 3600_000 }],
+  }
+  const ranked = decide([risky, far], { ...DEFAULTS, burnRates: {} }, { pins: {} }, t)
+  assert.equal(ranked.target.provider, 'workbuddy', '缺口 100 分/时 > 10 分/时，按缺口优先而不是总额')
+  const safe = decide(
+    [risky, far],
+    { ...DEFAULTS, burnRates: { workbuddy: 200, codearts: 20 } },
+    { pins: {}, lastTarget: 'codearts' },
+    t,
+  )
+  assert.equal(safe.target.provider, 'codearts', '两条线均无到期风险时保持当前线，不切免费网关')
+  assert.ok(safe.target.atRisk === 0 && safe.target.deficit === 0)
+  const measuredState = {
+    pins: {},
+    lastTarget: 'workbuddy',
+    burnSamples: {
+      workbuddy: [
+        { t: t - 2 * 3600_000, c: 300, a: 1 },
+        { t: t - 1 * 3600_000, c: 250, a: 1 },
+      ],
+    },
+  }
+  const measuredDecision = decide([risky, far], { ...DEFAULTS }, measuredState, t)
+  assert.equal(measuredDecision.target.provider, 'workbuddy', '使用实测燃烧速率参与风险计算')
+  assert.equal(measuredDecision.target.burnRate, 50, '实测燃烧速率 50 分/时')
+  console.log('== 到期压力 + 燃烧速率风险 OK')
+}
 
 // ---- 4. mock ctx 跑 apply（临时 HOME，不碰真实状态文件） ----
 const fakeHome = mkdtempSync(join(tmpdir(), 'credit-router-test-'))
