@@ -21,11 +21,31 @@ const {
   isAuthError,
   lineDownProviders,
   workbuddyProbeDown,
+  parseCodeartsCredits,
+  setKnownProviders,
+  gatewayFamily,
 } = __test
 
 // ---- 1. 收集器（真实文件，只读） ----
 const now = Date.now()
-const lines = collectLines(now)
+const mockCatalog = {
+  providers: ['workbuddy', 'dsh-model-free', 'dsh-model-siliconflow', 'our-free-model', 'our-free-model-region'],
+  providerLabels: {
+    'dsh-model-free': 'dsh-model 免费池',
+    'dsh-model-siliconflow': '硅基流动 SiliconFlow',
+    'our-free-model': 'Our Free Model',
+    'our-free-model-region': 'Our Free Model · region-limited',
+  },
+  modelsByProvider: {
+    workbuddy: ['hy4flash'],
+    'dsh-model-free': ['free/smart'],
+    'dsh-model-siliconflow': ['siliconflow/Qwen/Qwen2.5-7B-Instruct', 'siliconflow/deepseek-ai/DeepSeek-V3'],
+    'our-free-model': ['big-pickle', 'deepseek-v4.1-flash-free', 'beam-free'],
+    'our-free-model-region': ['muse-ember-1.1-free'],
+  },
+  default: null,
+}
+const lines = collectLines(now, mockCatalog)
 console.log('== 收集到', lines.length, '条线')
 for (const line of lines) {
   console.log(
@@ -42,7 +62,8 @@ const ca = lines.find((l) => l.key === 'codearts')
 assert.ok(ca && ca.buckets.some((b) => b.expiresAt), 'codearts 应有到期桶')
 const gateways = lines.filter((l) => l.kind === 'gateway')
 console.log('== 免费网关线', gateways.map((g) => `${g.key}（${g.detail}）`).join('、') || '（未安装）')
-assert.ok(gateways.length >= 1, '本机装了 dsh-model / our-free-model，应读到免费网关线')
+assert.equal(gateways.length, 4, 'dsh-model 与 our-free-model 的子 provider 应各成一条免费网关线')
+assert.deepEqual(gateways.map((g) => g.key), ['dsh-model-free', 'dsh-model-siliconflow', 'our-free-model', 'our-free-model-region'])
 
 // ---- 2. 策略 ----
 const state = { pins: {} }
@@ -89,6 +110,22 @@ assert.equal(
 assert.equal(decide([gwDsh], { ...config, freeFallback: false }, { pins: {} }, now).target, null, 'freeFallback=false 时不兜底')
 // 固定免费网关
 assert.equal(decide([urgent, gwDsh], config, { pins: { 'dsh-model': now + 3600_000 } }, now).target?.provider, 'dsh-model', '固定免费网关应生效')
+// 拆分级别的兜底：子 provider 各成一条线路，按各自健康模型数排序
+const gwSplit = [
+  { key: 'dsh-model-free', provider: 'dsh-model-free', title: 'dsh-model 免费池', kind: 'gateway', credits: 0, unit: '免费', buckets: [], urgency: 0, displayOnly: false, gateway: { verified: ['free/smart'], broken: [] } },
+  { key: 'dsh-model-siliconflow', provider: 'dsh-model-siliconflow', title: '硅基流动 SiliconFlow', kind: 'gateway', credits: 0, unit: '免费', buckets: [], urgency: 0, displayOnly: false, gateway: { verified: ['siliconflow/a', 'siliconflow/b'], broken: [] } },
+  { key: 'our-free-model', provider: 'our-free-model', title: 'Our Free Model', kind: 'gateway', credits: 0, unit: '免费', buckets: [], urgency: 0, displayOnly: false, gateway: { available: ['x', 'y'] } },
+  { key: 'our-free-model-region', provider: 'our-free-model-region', title: 'Our Free Model · region-limited', kind: 'gateway', credits: 0, unit: '免费', buckets: [], urgency: 0, displayOnly: false, gateway: { available: [] } },
+]
+const splitDec = decide(gwSplit, config, { pins: {} }, now)
+assert.equal(splitDec.target?.provider, 'dsh-model-siliconflow', '健康模型数最多的子 provider 优先兜底')
+assert.ok(splitDec.reason.includes('2 个可用模型'), '兜底理由应体现子 provider 的可用模型数')
+const familyDec = decide(gwSplit, { ...config, fallbackLines: ['our-free-model'] }, { pins: {} }, now)
+assert.equal(familyDec.target?.provider, 'our-free-model', '旧家族名应展开到子 provider')
+const exactDec = decide(gwSplit, { ...config, fallbackLines: ['our-free-model-region'] }, { pins: {} }, now)
+assert.equal(exactDec.target?.provider, 'our-free-model-region', '可按子 provider 精确配置兜底')
+const pinDec = decide(gwSplit, config, { pins: { 'our-free-model-region': now + 3600_000 } }, now)
+assert.equal(pinDec.target?.provider, 'our-free-model-region', '固定子 provider 应生效')
 console.log('== 免费网关兜底策略 OK')
 
 // ---- 2c. 线路健康：认证冷却 / workbuddy 探针失败不参与调度 ----
@@ -129,6 +166,39 @@ assert.ok(downDecision.down?.workbuddy, '决策应携带 down 信息')
 // 探针失败的线同样被跳过（lineDownProviders 从池文件读出）
 console.log('== 线路健康过滤 OK')
 
+// ---- 2d. CodeArts 实时积分解析 + 未启用线路 ----
+{
+  const parsed = parseCodeartsCredits({
+    package: { package_name_cn: '体验版', status: 'normal' },
+    start_date: '2026-12-01',
+    end_date: '2027-01-02',
+    metrics: [
+      { name: 'usageTotalPackageCredit', package_credit_amount: 27600, package_credit_used: 9862.17, package_credit_remain: 17737.83, package_credit_expiring_amount: 3237.83 },
+      { name: 'usageBasicPackageCredit', package_credit_amount: 500, package_credit_used: 0, package_credit_remain: 500 },
+    ],
+  })
+  assert.equal(parsed.planName, '体验版')
+  assert.deepEqual(parsed.total, { total: 27600, used: 9862.17, remain: 17737.83, expiring: 3237.83 })
+  assert.equal(parsed.periodEnd, '2027-01-02')
+  assert.equal(parseCodeartsCredits({ metrics: [] }), null, '缺积分指标应返回 null')
+
+  // 未启用（模型目录里没有该 provider）的线路不参与调度
+  const fakeOfficeAce = {
+    key: 'officeace', provider: 'officeace', title: 'OfficeAce', kind: 'expiring',
+    credits: 500, unit: '分', buckets: [{ amount: 500, expiresAt: now + 3600_000 }], urgency: 500,
+    displayOnly: false, providerAvailable: false,
+  }
+  assert.equal(decide([urgent, fakeOfficeAce], config, { pins: {} }, now).target?.provider, 'workbuddy', '未启用线路不应参与调度')
+
+  setKnownProviders(['workbuddy', 'codearts'])
+  const gatedLines = collectLines(now)
+  assert.equal(gatedLines.find((l) => l.key === 'officeace')?.providerAvailable, false, '目录里没有 officeace → 未启用')
+  assert.equal(gatedLines.find((l) => l.key === 'agy')?.providerAvailable, false, '目录里没有 agy → 未启用')
+  assert.equal(gatedLines.find((l) => l.key === 'codearts')?.providerAvailable, true, '目录里有 codearts → 可用')
+  setKnownProviders(null)
+}
+console.log('== CodeArts 积分解析 / 未启用线路 OK')
+
 // ---- 3. 烧钱模型启发式 ----
 assert.equal(pickBurnModel(['glm-5.3', 'deepseek-v4.1-flash', 'kimi-k3-pro']), 'deepseek-v4.1-flash')
 assert.equal(pickBurnModel(['hy4flash', 'hy4max']), 'hy4flash')
@@ -153,6 +223,27 @@ assert.equal(
 )
 assert.equal(pickGatewayModel('dsh-model', [], gwDsh.gateway), null, '空目录应返回 null')
 console.log('== 网关模型选择 OK')
+
+// ---- 3c. 免费网关按子 provider 拆分：每个子供应商单独成线、独立统计 ----
+{
+  const gws = lines.filter((l) => l.kind === 'gateway')
+  const keys = gws.map((g) => g.key)
+  assert.equal(new Set(keys).size, keys.length, '子 provider 线路不应重名')
+  assert.ok(keys.includes('dsh-model-free') && keys.includes('dsh-model-siliconflow') && keys.includes('our-free-model') && keys.includes('our-free-model-region'))
+  assert.ok(!keys.includes('dsh-model') && !keys.includes('workbuddy'), '不应再产生合并网关线或无关线路')
+  const sf = gws.find((g) => g.key === 'dsh-model-siliconflow')
+  assert.deepEqual(sf.gateway.verified, ['siliconflow/Qwen/Qwen2.5-7B-Instruct', 'siliconflow/deepseek-ai/DeepSeek-V3'], 'dsh-model 健康数据只统计本子供应商目录内的模型')
+  assert.equal(sf.title, '硅基流动 SiliconFlow', '标题取模型目录 provider group name')
+  const main = gws.find((g) => g.key === 'our-free-model')
+  const region = gws.find((g) => g.key === 'our-free-model-region')
+  assert.ok(main.detail.includes('/3 个可用'), 'OFM 主线路独立统计自己的模型')
+  assert.ok(region.detail.includes('区域受限 1/1'), 'OFM 区域线路独立统计')
+  assert.equal(gatewayFamily('dsh-model-siliconflow'), 'dsh-model')
+  assert.equal(gatewayFamily('dsh-model'), 'dsh-model')
+  assert.equal(gatewayFamily('our-free-model-region'), 'our-free-model')
+  assert.equal(gatewayFamily('workbuddy'), null)
+}
+console.log('== 网关子供应商拆分 OK')
 
 // ---- 4. mock ctx 跑 apply（临时 HOME，不碰真实状态文件） ----
 const fakeHome = mkdtempSync(join(tmpdir(), 'credit-router-test-'))
