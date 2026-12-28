@@ -1,11 +1,21 @@
 {
   "name": "dsh-credit-router",
   "displayName": "积分调度器 Credit Router",
-  "description": "把每日刷新、定期刷新、会到期的模型供应商放在一起，按剩余时间自动切换消耗目标，减少积分浪费",
-  "version": "1.2.4",
+  "description": "把每日刷新、定期刷新、会到期的模型供应商放在一起，按分层到期压力与实测燃烧速率自动切换消耗目标，减少积分浪费",
+  "version": "1.3.0",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/peng533-w/dsh-credit-router.git"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     ".": {
       "default": "./lib/index.mjs"
@@ -15,7 +25,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "dsh": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0",
+    "dsh": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0",
     "node": "^22.19.0 || >=24.0.0"
   },
   "dsh": {
@@ -38,8 +48,8 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.4 <5.0.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.1.7-rc.1 <0.2.0 || >=0.2.0-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0",
     "@deepseek-ai/schemastery": ">=3.18.4 <4.0.0",
     "react": "^18.2.0"
   }
