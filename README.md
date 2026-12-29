@@ -1,6 +1,6 @@
 # dsh-credit-router
 
-> **v1.3.0** · DeepSeek Harness 积分调度器：聚合每日刷新、定期刷新与临期失效的模型供应商积分，按「分层到期压力 − 实测燃烧速率」的缺口自动切换消耗目标，减少积分浪费；积分线均无到期风险或耗尽时自动兜底到免费网关，并提供 `credit-router/auto` 虚拟代理模型与故障转移。
+> **v1.3.1** · DeepSeek Harness 积分调度器：聚合每日刷新、定期刷新与临期失效的模型供应商积分，按「分层到期压力 − 实测燃烧速率」的缺口自动切换消耗目标，减少积分浪费；积分线均无到期风险或耗尽时自动兜底到免费网关，并提供 `credit-router/auto` 虚拟代理模型与故障转移。
 
 ## 安装
 
@@ -13,7 +13,7 @@ dsh plugin add github:peng533-w/dsh-credit-router
 也可指定版本标签：
 
 ```bash
-dsh plugin add github:peng533-w/dsh-credit-router#v1.3.0
+dsh plugin add github:peng533-w/dsh-credit-router#v1.3.1
 ```
 
 兼容性：
@@ -87,6 +87,11 @@ dsh plugin add github:peng533-w/dsh-credit-router#v1.3.0
 - `lib/client/index.js` — 设置页状态卡片（中英文界面）
 - `test/smoke.mjs` — 临时目录全隔离冒烟测试
 - `test/audit.mjs` — 13 项回归测试（HTTP `400`/`413`、pin 替换、冷却隔离、多跳 failover、过期桶过滤、串行持久化、前端 VM 渲染等）
+
+## v1.3.1 主要变更
+
+- **修复 DSH 0.4.x 启用失败**：移除对宿主 Cordis `timer` 服务的强依赖（`inject` 精简为 `['llm']`），改用带 `unref()` 与 `ctx.effect` 卸载统一清理的原生 `setTimeout` / `setInterval`，修复启用时报错 `pending (waiting for service: timer)`。
+- **完善清理与回归测试**：补充卸载清理逻辑（`proxyHandle` 释放与 `actions` 置空），并在 `smoke.mjs` / `audit.mjs` 中加入禁访问 `ctx.timer` / `ctx.setTimeout` / `ctx.setInterval` 的回归断言。
 
 ## v1.3.0 主要变更
 

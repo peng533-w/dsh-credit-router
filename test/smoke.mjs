@@ -3,6 +3,7 @@
  * 运行：node test/smoke.mjs
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -197,8 +198,9 @@ try {
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     llm: fakeLlm,
     on(evt, fn) { (handlers[evt] ??= []).push(fn) },
-    setInterval() { return () => {} },
-    setTimeout(fn, ms) { calls.push({ kind: 'boot', fn, ms }); return () => {} },
+    get timer() { throw new Error('must not access ctx.timer') },
+    get setTimeout() { throw new Error('must not access ctx.setTimeout') },
+    get setInterval() { throw new Error('must not access ctx.setInterval') },
     effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return () => d?.() },
     inject(deps, cb) {
       if (deps.includes('modelController')) {
@@ -215,12 +217,27 @@ try {
   }
   apply(ctx, { dshHome: fakeHome, statePath: join(fakeHome, '.credit-router.json') })
   assert.equal(name, 'dsh-credit-router')
-  assert.deepEqual(inject, ['llm', 'timer'])
+  assert.deepEqual(inject, ['llm'])
+  assert.ok(!inject.includes('timer'))
   assert.ok(llmCalls.some((c) => c.kind === 'register' && c.routes[0] === PROXY_ROUTE))
   const routePaths = calls.filter((c) => c.kind === 'route').map((c) => c.path)
   assert.ok(routePaths.includes('/api/credit-router/reset-cooldown'))
   assert.ok(routePaths.includes('/api/credit-router/refresh'))
-  await calls.find((c) => c.kind === 'boot').fn()
+  const switchHandler = calls.find((c) => c.kind === 'route' && c.path === '/api/credit-router/switch-now').handler
+  const mockReq = new EventEmitter()
+  mockReq.method = 'POST'
+  let switchStatus = 0
+  let switchBody = ''
+  const mockRes = {
+    writeHead: (s) => { switchStatus = s },
+    end: (b) => { switchBody = String(b || '') },
+  }
+  const switchPromise = switchHandler(mockReq, mockRes)
+  mockReq.emit('data', Buffer.from('{}'))
+  mockReq.emit('end')
+  await switchPromise
+  assert.equal(switchStatus, 200)
+  assert.equal(JSON.parse(switchBody).ok, true)
   const sentinel = { kind: 'enter' }
   assert.deepEqual(handlers['agent/pre-step'][0]({ agent: { sessionId: 's1' }, modelSelection: { provider: 'workbuddy', model: 'hy4flash' } }, () => sentinel), sentinel)
   // 验证卸载 disposer 全部可执行且不抛错

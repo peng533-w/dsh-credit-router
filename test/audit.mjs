@@ -178,8 +178,9 @@ await test('HTTP 端点：400 非法 JSON、413 超大 body、pin 替换旧 pin�
       logger: { info: () => {}, warn: () => {}, error: () => {} },
       llm: { registerAdapter: () => ({ replace: () => {} }), resolveModelInfo: async () => ({}), async *stream() {} },
       on: () => {},
-      setInterval: () => () => {},
-      setTimeout: () => () => {},
+      get timer() { throw new Error('must not access ctx.timer') },
+      get setTimeout() { throw new Error('must not access ctx.setTimeout') },
+      get setInterval() { throw new Error('must not access ctx.setInterval') },
       effect: (fn) => { const d = fn(); if (typeof d === 'function') effects.push(d); return () => d?.() },
       inject: (deps, cb) => {
         if (deps.includes('webServer')) {
